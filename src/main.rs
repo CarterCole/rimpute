@@ -99,11 +99,17 @@ struct ModelArgs {
     #[arg(long, default_value_t = 1600)]
     states: usize,
     /// HMM states for phasing.
-    #[arg(long, default_value_t = 280)]
+    #[arg(long, default_value_t = 600)]
     phase_states: usize,
     /// Phasing iterations.
     #[arg(long, default_value_t = 10)]
     phase_iterations: usize,
+    /// Genotype-compatible reference haplotypes per step and direction for phasing.
+    #[arg(long, default_value_t = 8)]
+    compat: usize,
+    /// Sweep phasing in one direction only.
+    #[arg(long)]
+    no_alternate: bool,
     /// PBWT neighbours taken above and below per step and direction.
     #[arg(long, default_value_t = 8)]
     neighbours: usize,
@@ -120,8 +126,11 @@ struct ModelArgs {
     #[arg(long, default_value_t = 1e-3)]
     err: f64,
     /// Initial switch intensity per cM.
-    #[arg(long, default_value_t = 3.0)]
+    #[arg(long, default_value_t = 6.0)]
     rho: f64,
+    /// Multiplier applied to the estimated switch intensity.
+    #[arg(long, default_value_t = 3.0)]
+    rho_scale: f64,
     /// Keep err and rho fixed instead of estimating them.
     #[arg(long)]
     no_estimate: bool,
@@ -138,10 +147,11 @@ struct ModelArgs {
 impl ModelArgs {
     fn options(&self) -> RunOptions {
         RunOptions {
-            phase: PhaseParams { iterations: self.phase_iterations, states: self.phase_states, neighbours: self.neighbours.div_ceil(2).max(1), step_cm: self.step, seed: self.seed },
+            phase: PhaseParams { iterations: self.phase_iterations, states: self.phase_states, neighbours: self.neighbours.div_ceil(2).max(1), step_cm: self.step, seed: self.seed, compat: self.compat, alternate: !self.no_alternate },
             imp: ImputeParams { states: self.states, neighbours: self.neighbours, step_cm: self.step, window_cm: self.window, overlap_cm: self.overlap, thresh: self.threshold },
             hmm: HmmParams { err: self.err, rho: self.rho },
             estimate: !self.no_estimate,
+            rho_scale: self.rho_scale,
             use_input_phase: self.use_input_phase,
         }
     }
@@ -248,6 +258,9 @@ struct FoldsArgs {
     out: String,
     #[arg(long)]
     write_vcf: bool,
+    /// Diagnostic: give the targets their true phase and keep it.
+    #[arg(long)]
+    true_phase: bool,
     #[command(flatten)]
     model: ModelArgs,
 }
@@ -389,13 +402,16 @@ fn cmd_impute(a: ImputeArgs, threads: usize) -> Result<()> {
     let mut n_written = 0usize;
     run::run(panel, &l.target, &l.map, &a.model.options(), |w, probs, ctx| {
         let keep = |j: usize| region.contains(&panel.chrom, panel.markers[j].pos);
-        let chunks: Vec<(usize, usize)> = (w.core_start..w.core_end).step_by(4096).map(|s| (s, (s + 4096).min(w.core_end))).collect();
-        let texts: Vec<Vec<u8>> = chunks
-            .par_iter()
-            .map(|&(s, e)| output::format_lines(panel, &panel.chrom, s, e, w.core_start, probs, &ploidy, &ctx.typed, gp, &nums, &keep))
-            .collect();
-        for t in texts {
-            out.write(&t)?;
+        let chunks: Vec<(usize, usize)> = (w.core_start..w.core_end).step_by(1024).map(|s| (s, (s + 1024).min(w.core_end))).collect();
+        // format a bounded number of chunks at a time so the text never holds a whole window
+        for group in chunks.chunks(4 * rayon::current_num_threads()) {
+            let texts: Vec<Vec<u8>> = group
+                .par_iter()
+                .map(|&(s, e)| output::format_lines(panel, &panel.chrom, s, e, w.core_start, probs, &ploidy, &ctx.typed, gp, &nums, &keep))
+                .collect();
+            for t in texts {
+                out.write(&t)?;
+            }
         }
         n_written += w.core_end - w.core_start;
         Ok(())
@@ -526,6 +542,7 @@ fn cmd_folds(a: FoldsArgs, threads: usize) -> Result<()> {
     let opts = a.model.options();
     let nums = NumTable::new();
     let mut timings = Vec::new();
+    let mut switch_total = (0usize, 0usize);
     for (k, fold) in folds.iter().enumerate() {
         if only.as_ref().is_some_and(|o| !o.contains(&k)) {
             continue;
@@ -541,7 +558,11 @@ fn cmd_folds(a: FoldsArgs, threads: usize) -> Result<()> {
             }
         }
         // typed markers: same indices in refk (markers are unchanged by sample subsetting)
-        let tgt = eval::target_from_panel(&panel, &fold_idx, &typed, "T_", 1000 + k as u64);
+        let tgt = eval::target_from_panel(&panel, &fold_idx, &typed, "T_", 1000 + k as u64, a.true_phase);
+        let mut opts = opts.clone();
+        if a.true_phase {
+            opts.use_input_phase = std::env::var("RIMPUTE_TRUE_PHASE_ITERATE").is_err();
+        }
         log!("fold", fold = k, samples = fold.len(), ref_haps = refk.n_haps, typed = typed.len());
         let mut out = if a.write_vcf {
             let mut o = OutFile::create(&format!("{}.fold{k}.vcf.gz", a.out), 5)?;
@@ -551,7 +572,7 @@ fn cmd_folds(a: FoldsArgs, threads: usize) -> Result<()> {
             None
         };
         let ploidy = tgt.ploidy.clone();
-        run::run(&refk, &tgt, &map, &opts, |w, probs, ctx| {
+        let ctx = run::run(&refk, &tgt, &map, &opts, |w, probs, ctx| {
             // accumulate stats at untyped markers, with dosages rounded as in VCF output
             let stats: Vec<(usize, eval::MarkerStats)> = (w.core_start..w.core_end)
                 .into_par_iter()
@@ -585,6 +606,10 @@ fn cmd_folds(a: FoldsArgs, threads: usize) -> Result<()> {
         if let Some(o) = out {
             o.finish()?;
         }
+        let (sw, pairs) = eval::switch_errors(&panel, &fold_idx, &typed, &ctx.haps);
+        switch_total.0 += sw;
+        switch_total.1 += pairs;
+        log!("fold", fold = k, switch_error = format!("{:.4}", sw as f64 / pairs.max(1) as f64), err = format!("{:.2e}", ctx.hmm.err), rho = format!("{:.3}", ctx.hmm.rho));
         let secs = util::elapsed() - t0;
         timings.push((k, secs));
         log!("fold", fold = k, secs = format!("{secs:.2}"), peak_mem = fmt_bytes(peak_rss_bytes()));
@@ -598,7 +623,8 @@ fn cmd_folds(a: FoldsArgs, threads: usize) -> Result<()> {
     eval::write_bins(&format!("{}.bins.tsv", a.out), &rows, "rimpute")?;
     let j = serde_json::json!({
         "chrom": panel.chrom, "folds": a.folds, "eval_samples": eval_samples.len(),
-        "typed_markers": typed.len(), "fold_seconds": timings, "peak_rss_bytes": peak_rss_bytes(), "bins": rows,
+        "typed_markers": typed.len(), "fold_seconds": timings,
+        "switch_error_rate": switch_total.0 as f64 / switch_total.1.max(1) as f64, "peak_rss_bytes": peak_rss_bytes(), "bins": rows,
     });
     std::fs::write(format!("{}.json", a.out), serde_json::to_string_pretty(&j)?)?;
     Ok(())
@@ -656,9 +682,11 @@ fn cmd_score(a: ScoreArgs, threads: usize) -> Result<()> {
     let region = a.region.as_deref().map(Region::parse).transpose()?;
     let (panel, _) = run::load_reference(&a.truth, region.as_ref(), &|_| true, threads, 1024).context("loading truth")?;
     let mut exclude = vec![false; panel.n_markers()];
+    let mut typed = vec![false; panel.n_markers()];
     if let Some(s) = &a.sites {
         for m in eval::sites_to_markers(&panel, s, threads)? {
             exclude[m] = true;
+            typed[m] = true;
         }
     }
     if let Some(r) = &region {
@@ -669,7 +697,11 @@ fn cmd_score(a: ScoreArgs, threads: usize) -> Result<()> {
         }
     }
     let mut scorer = Scorer::new(panel.n_markers());
-    let samples = eval::score_vcfs(&panel, &a.imputed, &exclude, &a.strip_prefix, threads, &mut scorer)?;
+    let mut sw = (0usize, 0usize);
+    let samples = eval::score_vcfs(&panel, &a.imputed, &exclude, &a.strip_prefix, threads, &mut scorer, &typed, &mut sw)?;
+    if sw.1 > 0 {
+        log!("score", switch_error = format!("{:.4}", sw.0 as f64 / sw.1 as f64), het_pairs = sw.1);
+    }
     let (hs, pl) = (&panel.hap_start, &panel.ploidy);
     let haps: Vec<usize> = samples.iter().flat_map(|&s| (0..pl[s] as usize).map(move |j| hs[s] as usize + j)).collect();
     scorer.truth_af = eval::truth_af(&panel, &haps);

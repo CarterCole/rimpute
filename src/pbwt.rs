@@ -54,6 +54,14 @@ impl HapMatrix {
     pub fn row(&self, m: usize) -> &[u64] {
         &self.bits[m * self.words..(m + 1) * self.words]
     }
+    /// Rows in the given order.
+    pub fn reorder(&self, order: &[usize]) -> HapMatrix {
+        let mut bits = Vec::with_capacity(self.words * order.len());
+        for &m in order {
+            bits.extend_from_slice(self.row(m));
+        }
+        HapMatrix { n_haps: self.n_haps, n_markers: order.len(), words: self.words, bits }
+    }
     /// Copy of rows `[a, b)` with extra haplotype columns appended (initially 0).
     pub fn slice_with_extra(&self, a: usize, b: usize, extra: usize) -> HapMatrix {
         let mut out = HapMatrix::new(b - a, self.n_haps + extra);

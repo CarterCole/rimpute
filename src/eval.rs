@@ -200,7 +200,7 @@ pub fn samples_from_panel(path: &str, pop: &str) -> Result<Vec<String>> {
 }
 
 /// Target made from reference samples' genotypes at typed markers, unphased.
-pub fn target_from_panel(panel: &RefPanel, samples: &[usize], typed: &[usize], prefix: &str, seed: u64) -> Target {
+pub fn target_from_panel(panel: &RefPanel, samples: &[usize], typed: &[usize], prefix: &str, seed: u64, true_phase: bool) -> Target {
         let mut rng = crate::util::Rng64::new(seed);
     let ns = samples.len();
     let mut gt = Vec::with_capacity(typed.len() * 2 * ns);
@@ -213,7 +213,7 @@ pub fn target_from_panel(panel: &RefPanel, samples: &[usize], typed: &[usize], p
             } else {
                 let (a, b) = (panel.allele(h, m), panel.allele(h + 1, m));
                 // hide the true phase
-                if rng.next_bool() {
+                if true_phase || rng.next_bool() {
                     gt.extend([a, b]);
                 } else {
                     gt.extend([b, a]);
@@ -226,9 +226,48 @@ pub fn target_from_panel(panel: &RefPanel, samples: &[usize], typed: &[usize], p
         ploidy: samples.iter().map(|&s| panel.ploidy[s]).collect(),
         markers: typed.to_vec(),
         gt,
-        all_phased: false,
+        all_phased: true_phase,
         chrom: panel.chrom.clone(),
     }
+}
+
+/// Switch error rate of phased haplotypes (`haps[t * 2n + h]`) against the panel's truth:
+/// (phase changes between consecutive heterozygotes, heterozygote pairs).
+fn switch_min_maf() -> f64 {
+    std::env::var("RIMPUTE_SWITCH_MIN_MAF").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0)
+}
+
+pub fn switch_errors(panel: &RefPanel, samples: &[usize], typed: &[usize], haps: &[u8]) -> (usize, usize) {
+    let nh = 2 * samples.len();
+    let (mut sw, mut pairs) = (0, 0);
+    let min_maf = switch_min_maf();
+    let counts = if min_maf > 0.0 { panel.alt_counts() } else { Vec::new() };
+    let common = |m: usize| min_maf <= 0.0 || {
+        let f = counts[m] as f64 / panel.n_haps as f64;
+        f.min(1.0 - f) >= min_maf
+    };
+    for (si, &s) in samples.iter().enumerate() {
+        if panel.ploidy[s] != 2 {
+            continue;
+        }
+        let h = panel.hap_start[s] as usize;
+        let mut last: Option<bool> = None;
+        for (t, &m) in typed.iter().enumerate() {
+            let (a, b) = (panel.allele(h, m), panel.allele(h + 1, m));
+            if a == b || !common(m) {
+                continue;
+            }
+            let same = haps[t * nh + 2 * si] == a;
+            if let Some(l) = last {
+                pairs += 1;
+                if l != same {
+                    sw += 1;
+                }
+            }
+            last = Some(same);
+        }
+    }
+    (sw, pairs)
 }
 
 /// Typed reference markers for a sites file (VCF; matched by POS, REF and ALT).
@@ -266,6 +305,8 @@ pub fn score_vcfs(
     strip_prefix: &str,
     threads: usize,
     scorer: &mut Scorer,
+    typed: &[bool],
+    switches: &mut (usize, usize),
 ) -> Result<Vec<usize>> {
     let mut by_key: HashMap<(u32, &str, &str), usize> = HashMap::new();
     for (i, m) in panel.markers.iter().enumerate() {
@@ -287,7 +328,7 @@ pub fn score_vcfs(
         all_samples.extend(map.iter().map(|x| x.unwrap()));
         // the fast reader decodes GT only; DS is read from the text
         drop(rd);
-        score_one_file(panel, f, &map, &by_key, exclude_markers, scorer)?;
+        score_one_file(panel, f, &map, &by_key, exclude_markers, scorer, typed, switches)?;
         log!("score", file = f, samples = map.len());
     }
     Ok(all_samples)
@@ -300,7 +341,12 @@ fn score_one_file(
     by_key: &HashMap<(u32, &str, &str), usize>,
     exclude: &[bool],
     scorer: &mut Scorer,
+    typed: &[bool],
+    switches: &mut (usize, usize),
 ) -> Result<()> {
+    let mut last: Vec<Option<bool>> = vec![None; map.len()];
+    let min_maf = switch_min_maf();
+    let counts = if min_maf > 0.0 { panel.alt_counts() } else { Vec::new() };
     use std::io::BufRead;
     let f = std::fs::File::open(path)?;
     let rd: Box<dyn BufRead> = if path.ends_with(".gz") {
@@ -328,6 +374,39 @@ fn score_one_file(
             bail!("{path}: records need GT and DS");
         };
         let markers: Vec<Option<usize>> = alts.iter().map(|a| by_key.get(&(pos, r, a)).copied()).collect();
+        if alts.len() == 1 {
+            let common = |m: usize| min_maf <= 0.0 || {
+                let f = counts[m] as f64 / panel.n_haps as f64;
+                f.min(1.0 - f) >= min_maf
+            };
+            if let Some(m) = markers[0].filter(|&m| typed[m] && common(m)) {
+                // switch errors at typed heterozygotes
+                for (s, field) in line.split('\t').skip(9).enumerate() {
+                    let ps = map[s].unwrap();
+                    if panel.ploidy[ps] != 2 {
+                        continue;
+                    }
+                    let h = panel.hap_start[ps] as usize;
+                    let (ta, tb) = (panel.allele(h, m), panel.allele(h + 1, m));
+                    if ta == tb {
+                        continue;
+                    }
+                    let gt = field.split(':').nth(gi).unwrap_or(".");
+                    let (a, b, _) = crate::vcf::parse_gt(gt.as_bytes())?;
+                    if a == b || a > 1 || b > 1 {
+                        continue;
+                    }
+                    let same = a == ta;
+                    if let Some(l) = last[s] {
+                        switches.1 += 1;
+                        if l != same {
+                            switches.0 += 1;
+                        }
+                    }
+                    last[s] = Some(same);
+                }
+            }
+        }
         if markers.iter().all(|m| m.is_none_or(|m| exclude[m])) {
             continue;
         }

@@ -155,6 +155,7 @@ pub struct PanelBuilder {
     n_seqs: usize,
     rows: Vec<Vec<u64>>, // bit-packed alleles of the current block's markers
     remap: Vec<u32>,
+    tmp: Vec<u32>,
     pub n_missing_set_ref: u64,
 }
 
@@ -170,6 +171,7 @@ impl PanelBuilder {
             n_seqs: 1,
             rows: Vec::new(),
             remap: Vec::new(),
+            tmp: Vec::new(),
             n_missing_set_ref: 0,
         }
     }
@@ -177,42 +179,54 @@ impl PanelBuilder {
     /// Add a marker; `alleles[h]` is 0 or 1 for each haplotype.
     pub fn push(&mut self, marker: Marker, alleles: &[u8]) {
         debug_assert_eq!(alleles.len(), self.n_haps);
-        self.remap.clear();
-        self.remap.resize(2 * self.n_seqs, u32::MAX);
-        let mut next = 0u32;
-        for h in 0..self.n_haps {
-            let k = (self.hap2seq[h] as usize) * 2 + alleles[h] as usize;
-            if self.remap[k] == u32::MAX {
-                self.remap[k] = next;
-                next += 1;
-            }
-        }
-        if next as usize > self.max_seqs && !self.rows.is_empty() {
-            self.finish_block();
-            self.remap.clear();
-            self.remap.resize(2, u32::MAX);
-            next = 0;
-            for h in 0..self.n_haps {
-                let k = alleles[h] as usize;
-                if self.remap[k] == u32::MAX {
-                    self.remap[k] = next;
-                    next += 1;
-                }
-            }
-        }
-        for h in 0..self.n_haps {
-            let k = (self.hap2seq[h] as usize) * 2 + alleles[h] as usize;
-            self.hap2seq[h] = self.remap[k];
-        }
-        self.n_seqs = next as usize;
         let mut row = vec![0u64; self.n_haps.div_ceil(64)];
         for (h, &a) in alleles.iter().enumerate() {
             if a != 0 {
                 row[h >> 6] |= 1 << (h & 63);
             }
         }
-        self.rows.push(row);
-        self.markers.push(marker);
+        self.push_row(marker, row);
+    }
+
+    /// Add a marker from bit-packed alleles (bit `h` set = ALT on haplotype `h`).
+    pub fn push_row(&mut self, marker: Marker, row: Vec<u64>) {
+        loop {
+            self.remap.clear();
+            self.remap.resize(2 * self.n_seqs, u32::MAX);
+            let mut next = 0u32;
+            let mut overflow = false;
+            let max = self.max_seqs as u32;
+            let can_split = !self.rows.is_empty();
+            self.tmp.clear();
+            for (wi, &w) in row.iter().enumerate() {
+                let base = wi * 64;
+                let n = (self.n_haps - base).min(64);
+                for b in 0..n {
+                    let h = base + b;
+                    let k = (self.hap2seq[h] as usize) * 2 + ((w >> b) & 1) as usize;
+                    let mut id = self.remap[k];
+                    if id == u32::MAX {
+                        id = next;
+                        self.remap[k] = id;
+                        next += 1;
+                    }
+                    self.tmp.push(id);
+                }
+                if next > max && can_split {
+                    overflow = true;
+                    break;
+                }
+            }
+            if overflow {
+                self.finish_block();
+                continue;
+            }
+            std::mem::swap(&mut self.hap2seq, &mut self.tmp);
+            self.n_seqs = next as usize;
+            self.rows.push(row);
+            self.markers.push(marker);
+            return;
+        }
     }
 
     fn finish_block(&mut self) {
@@ -307,7 +321,6 @@ pub struct PanelIngest {
     pub n_skipped_no_alt: u64,
     max_seqs: usize,
     last_pos: u32,
-    alleles: Vec<u8>,
 }
 
 impl PanelIngest {
@@ -321,74 +334,99 @@ impl PanelIngest {
             n_skipped_no_alt: 0,
             max_seqs,
             last_pos: 0,
-            alleles: Vec::new(),
         }
     }
 
     pub fn add(&mut self, r: &RawRecord) -> Result<()> {
-        let n_samples = r.phased.len();
-        match &self.chrom {
-            None => {
-                self.chrom = Some(r.chrom.clone());
-                self.ploidy = (0..n_samples).map(|s| if r.is_ploidy1(s) { 1 } else { 2 }).collect();
-                let n_haps = self.ploidy.iter().map(|&p| p as usize).sum();
-                self.builder = Some(PanelBuilder::new(n_haps, self.max_seqs));
-            }
-            Some(c) if *c != r.chrom => bail!(
-                "reference has more than one chromosome ({} and {}); select one with --region",
-                c,
-                r.chrom
-            ),
-            _ => {}
+        self.add_batch(std::slice::from_ref(r))
+    }
+
+    /// Add records in file order. Splitting and bit-packing run in parallel; only the
+    /// block construction is sequential.
+    pub fn add_batch(&mut self, recs: &[RawRecord]) -> Result<()> {
+        use rayon::prelude::*;
+        let Some(first) = recs.first() else { return Ok(()) };
+        if self.chrom.is_none() {
+            let n_samples = first.phased.len();
+            self.chrom = Some(first.chrom.clone());
+            self.ploidy = (0..n_samples).map(|s| if first.is_ploidy1(s) { 1 } else { 2 }).collect();
+            let n_haps = self.ploidy.iter().map(|&p| p as usize).sum();
+            self.builder = Some(PanelBuilder::new(n_haps, self.max_seqs));
         }
-        if r.pos < self.last_pos {
-            bail!("reference is not sorted: {}:{} after position {}", r.chrom, r.pos, self.last_pos);
-        }
-        self.last_pos = r.pos;
-        self.n_records += 1;
-        if r.alts.is_empty() || r.alts.iter().all(|a| a == "*" || a == ".") {
-            self.n_skipped_no_alt += 1;
-            return Ok(());
-        }
-        let b = self.builder.as_mut().unwrap();
-        // collect haplotype allele codes once
-        let mut codes: Vec<u8> = Vec::with_capacity(b.n_haps);
-        for s in 0..n_samples {
-            let p = if r.is_ploidy1(s) { 1 } else { 2 };
-            if p != self.ploidy[s] {
-                bail!(
-                    "reference sample #{} changes ploidy at {}:{} (chrX PAR boundary?); impute the PAR and non-PAR regions separately with --region",
-                    s + 1,
-                    r.chrom,
-                    r.pos
-                );
+        let chrom = self.chrom.clone().unwrap();
+        for r in recs {
+            if r.chrom != chrom {
+                bail!("reference has more than one chromosome ({} and {}); select one with --region", chrom, r.chrom);
             }
-            if p == 2 && !r.phased[s] && r.gt[2 * s] != r.gt[2 * s + 1] {
-                bail!("reference genotype is unphased at {}:{}; the reference must be phased", r.chrom, r.pos);
+            if r.pos < self.last_pos {
+                bail!("reference is not sorted: {}:{} after position {}", r.chrom, r.pos, self.last_pos);
             }
-            for k in 0..p as usize {
-                let mut a = r.gt[2 * s + k];
-                if a == MISSING || a == ABSENT {
-                    b.n_missing_set_ref += 1;
-                    a = 0;
+            self.last_pos = r.pos;
+        }
+        self.n_records += recs.len() as u64;
+        let ploidy = &self.ploidy;
+        let n_haps = self.builder.as_ref().unwrap().n_haps;
+        let words = n_haps.div_ceil(64);
+        type Split = (Vec<(Marker, Vec<u64>)>, u64);
+        let parts: Vec<Result<Split>> = recs
+            .par_iter()
+            .with_min_len(16)
+            .map(|r| {
+                let mut out = Vec::with_capacity(r.alts.len());
+                let mut n_missing = 0u64;
+                let n_alt = r.alts.len();
+                if n_alt == 0 || r.alts.iter().all(|a| a == "*" || a == ".") {
+                    return Ok((out, 0));
                 }
-                codes.push(a);
-            }
-        }
-        if r.alts.len() > 1 {
-            self.n_split += 1;
-        }
-        for (ai, alt) in r.alts.iter().enumerate() {
-            if alt == "*" {
+                let mut rows = vec![vec![0u64; words]; n_alt];
+                let mut h = 0usize;
+                for s in 0..r.phased.len() {
+                    let p = if r.is_ploidy1(s) { 1 } else { 2 };
+                    if p != ploidy[s] {
+                        bail!(
+                            "reference sample #{} changes ploidy at {}:{} (chrX PAR boundary?); impute the PAR and non-PAR regions separately with --region",
+                            s + 1,
+                            r.chrom,
+                            r.pos
+                        );
+                    }
+                    if p == 2 && !r.phased[s] && r.gt[2 * s] != r.gt[2 * s + 1] {
+                        bail!("reference genotype is unphased at {}:{}; the reference must be phased", r.chrom, r.pos);
+                    }
+                    for k in 0..p as usize {
+                        let a = r.gt[2 * s + k];
+                        if a == MISSING || a == ABSENT {
+                            n_missing += 1;
+                        } else if a >= 1 && (a as usize) <= n_alt {
+                            rows[a as usize - 1][h >> 6] |= 1 << (h & 63);
+                        }
+                        h += 1;
+                    }
+                }
+                for (ai, (alt, row)) in r.alts.iter().zip(rows).enumerate() {
+                    let _ = ai;
+                    if alt == "*" {
+                        continue;
+                    }
+                    out.push((Marker { pos: r.pos, id: r.id.clone(), ref_allele: r.ref_allele.clone(), alt: alt.clone() }, row));
+                }
+                Ok((out, n_missing))
+            })
+            .collect();
+        let b = self.builder.as_mut().unwrap();
+        for (r, part) in recs.iter().zip(parts) {
+            let (markers, n_missing) = part?;
+            if markers.is_empty() {
+                self.n_skipped_no_alt += 1;
                 continue;
             }
-            let code = (ai + 1) as u8;
-            self.alleles.clear();
-            self.alleles.extend(codes.iter().map(|&c| (c == code) as u8));
-            b.push(
-                Marker { pos: r.pos, id: r.id.clone(), ref_allele: r.ref_allele.clone(), alt: alt.clone() },
-                &self.alleles,
-            );
+            if r.alts.len() > 1 {
+                self.n_split += 1;
+            }
+            b.n_missing_set_ref += n_missing;
+            for (m, row) in markers {
+                b.push_row(m, row);
+            }
         }
         Ok(())
     }

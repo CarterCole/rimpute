@@ -397,11 +397,18 @@ impl VcfReader {
                 }
             };
             self.pending = buf.split_off(cut);
-            let lines: Vec<&[u8]> = buf
-                .split(|&b| b == b'\n')
-                .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-                .filter(|l| !l.is_empty() && l[0] != b'#')
-                .collect();
+            let mut lines: Vec<&[u8]> = Vec::with_capacity(4096);
+            let mut st = 0;
+            for e in memchr::memchr_iter(b'\n', &buf).chain(std::iter::once(buf.len())) {
+                if e > st {
+                    let l = &buf[st..e];
+                    let l = l.strip_suffix(b"\r").unwrap_or(l);
+                    if !l.is_empty() && l[0] != b'#' {
+                        lines.push(l);
+                    }
+                }
+                st = e + 1;
+            }
             self.n_lines += lines.len() as u64;
             let n_out = self.kept.len();
             let keep = &self.keep;
@@ -454,6 +461,26 @@ impl VcfReader {
                 return Ok(Some(out));
             }
         }
+    }
+
+    /// Read batches on a background thread, `depth` batches ahead.
+    pub fn spawn_batches(mut self, depth: usize) -> mpsc::Receiver<Result<Vec<RawRecord>>> {
+        let (tx, rx) = mpsc::sync_channel(depth);
+        std::thread::spawn(move || loop {
+            match self.next_batch() {
+                Ok(Some(b)) => {
+                    if tx.send(Ok(b)).is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+            }
+        });
+        rx
     }
 
     /// Read everything that is left.

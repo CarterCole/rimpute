@@ -20,6 +20,10 @@ pub struct RunOptions {
     pub imp: ImputeParams,
     pub hmm: HmmParams,
     pub estimate: bool,
+    /// Multiplier on the EM switch-rate estimate. The composite states already absorb part
+    /// of the haplotype switching, so the EM estimate is low for interpolation; 3x was
+    /// best on 1000 Genomes EUR at chip density (see README).
+    pub rho_scale: f64,
     pub use_input_phase: bool,
 }
 
@@ -30,6 +34,7 @@ impl Default for RunOptions {
             imp: ImputeParams::default(),
             hmm: HmmParams { err: 1e-3, rho: 3.0 },
             estimate: true,
+            rho_scale: 3.0,
             use_input_phase: false,
         }
     }
@@ -48,22 +53,24 @@ pub fn load_reference(
         log!("ref", source = "rref", markers = p.n_markers(), haps = p.n_haps, blocks = p.blocks.len());
         return Ok((p, None));
     }
-    let mut rd = VcfReader::open(path, threads, region.cloned(), keep)?;
+    let rd = VcfReader::open(path, threads, region.cloned(), keep)?;
+    let header = rd.header.clone();
+    let samples = rd.kept.clone();
     let mut ing = PanelIngest::new(max_seqs);
     let mut last_log = 0u64;
-    while let Some(batch) = rd.next_batch()? {
-        for r in &batch {
-            ing.add(r)?;
-        }
+    let mut n_lines = 0u64;
+    // read and parse on a background thread while building blocks here
+    for batch in rd.spawn_batches(2) {
+        let batch = batch?;
+        n_lines += batch.len() as u64;
+        ing.add_batch(&batch)?;
         if ing.n_records - last_log >= 200_000 {
             last_log = ing.n_records;
             log!("ref", records = ing.n_records, pos = batch.last().map(|r| r.pos).unwrap_or(0));
         }
     }
     let n_split = ing.n_split;
-    let samples = rd.kept.clone();
-    let meta: Vec<String> = rd
-        .header
+    let meta: Vec<String> = header
         .meta
         .iter()
         .filter(|l| l.starts_with("##contig") || l.starts_with("##reference") || l.starts_with("##assembly"))
@@ -73,14 +80,14 @@ pub fn load_reference(
     log!(
         "ref",
         source = "vcf",
-        records = rd.n_lines,
+        records = n_lines,
         markers = p.n_markers(),
         multiallelic_split = n_split,
         haps = p.n_haps,
         blocks = p.blocks.len(),
         mem = fmt_bytes(p.heap_bytes() as u64)
     );
-    Ok((p, Some(rd.header)))
+    Ok((p, Some(header)))
 }
 
 /// Header lines of a panel as a header, for build detection.
@@ -197,7 +204,11 @@ pub fn run(
     // partially phased haplotypes, then the rest of the iterations).
     let t_phase = crate::util::elapsed();
     let mut pp = opts.phase.clone();
-    let mode = if opts.use_input_phase && target.all_phased { PhaseMode::Fixed } else { PhaseMode::Random };
+    let mode = match (target.all_phased, opts.use_input_phase) {
+        (true, true) => PhaseMode::Fixed,
+        (true, false) => PhaseMode::StartFromInput,
+        _ => PhaseMode::Random,
+    };
     let mut haps;
     if opts.estimate && mode != PhaseMode::Fixed && pp.iterations > 3 {
         let mut p1 = pp.clone();
@@ -207,6 +218,8 @@ pub fn run(
         });
         haps = r.haps;
         hp = estimate(panel, target, &typed_cm, &refmat, &haps, &skip, &windows, &opts.imp, hp);
+        hp.rho *= opts.rho_scale;
+        log!("estimate", using_rho = format!("{:.3}", hp.rho), scale = opts.rho_scale);
         pp.iterations -= 3;
         pp.seed += 1;
         let r = phase_from(target, &refmat, &typed_cm, hp, &pp, &haps);
@@ -218,6 +231,8 @@ pub fn run(
         haps = r.haps;
         if opts.estimate {
             hp = estimate(panel, target, &typed_cm, &refmat, &haps, &skip, &windows, &opts.imp, hp);
+            hp.rho *= opts.rho_scale;
+            log!("estimate", using_rho = format!("{:.3}", hp.rho), scale = opts.rho_scale);
         }
     }
     log!("phase", done = format!("{:.2}s", crate::util::elapsed() - t_phase), peak_mem = fmt_bytes(peak_rss_bytes()));

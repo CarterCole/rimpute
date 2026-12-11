@@ -22,11 +22,15 @@ pub struct PhaseParams {
     pub neighbours: usize,
     pub step_cm: f64,
     pub seed: u64,
+    /// Genotype-compatible reference haplotypes per step and direction.
+    pub compat: usize,
+    /// Alternate the sweep direction between iterations.
+    pub alternate: bool,
 }
 
 impl Default for PhaseParams {
     fn default() -> Self {
-        PhaseParams { iterations: 10, states: 280, neighbours: 4, step_cm: 0.1, seed: 1 }
+        PhaseParams { iterations: 10, states: 280, neighbours: 4, step_cm: 0.1, seed: 1, compat: 8, alternate: true }
     }
 }
 
@@ -108,45 +112,76 @@ pub fn phase(
             haps[m * nh + 2 * s + 1] = y;
         }
     }
-    let r = switch_probs(cm, hmm.rho);
-    let steps = make_steps(cm, pp.step_cm);
+    // Marker order for each sweep direction: forward and reversed. Alternating the sweep
+    // direction lets each half of the chromosome be decided with fresh information.
+    struct Dir {
+        order: Vec<usize>,
+        r: Vec<f32>,
+        steps: Vec<usize>,
+        refmat: HapMatrix,
+        compat: Vec<Vec<u32>>,
+    }
+    let make_dir = |rev: bool| -> Dir {
+        let order: Vec<usize> = if rev { (0..nm).rev().collect() } else { (0..nm).collect() };
+        let dcm: Vec<f64> = order.iter().map(|&m| if rev { cm[nm - 1] - cm[m] } else { cm[m] }).collect();
+        let rm = if rev { refmat.reorder(&order) } else { refmat.clone() };
+        let steps = make_steps(&dcm, pp.step_cm);
+        let compat = (0..ns)
+            .into_par_iter()
+            .map(|s| {
+                let gs: Vec<u8> = order.iter().map(|&m| g[m * ns + s]).collect();
+                compatible_candidates(&rm, n_ref, &gs, &steps, pp.compat)
+            })
+            .collect();
+        Dir { r: switch_probs(&dcm, hmm.rho), steps, refmat: rm, compat, order }
+    };
+    let alternate = pp.alternate && mode != PhaseMode::Fixed;
+    let dirs: Vec<Dir> = if alternate { vec![make_dir(false), make_dir(true)] } else { vec![make_dir(false)] };
     let mut group: Vec<u32> = (0..n_ref as u32).collect();
     group.extend((0..nh).map(|h| (n_ref + h / 2) as u32));
-    let eligible = vec![true; n_ref + nh];
+    let targets_as_states = std::env::var("RIMPUTE_NO_TARGET_STATES").is_err();
+    let mut eligible = vec![true; n_ref];
+    eligible.extend(std::iter::repeat_n(targets_as_states, nh));
     let queries: Vec<u32> = (n_ref as u32..(n_ref + nh) as u32).collect();
     let iterations = if mode == PhaseMode::Fixed { 1 } else { pp.iterations.max(1) };
+    let cper = 2 * pp.compat;
     let mut switches_per_iteration = Vec::new();
     for it in 0..iterations {
-        let mut mat = refmat.slice_with_extra(0, nm, nh);
-        for m in 0..nm {
+        let d = &dirs[it % dirs.len()];
+        let mut mat = d.refmat.slice_with_extra(0, nm, nh);
+        for (i, &m) in d.order.iter().enumerate() {
             for h in 0..nh {
-                mat.set(m, n_ref + h, haps[m * nh + h]);
+                mat.set(i, n_ref + h, haps[m * nh + h]);
             }
         }
-        let nb = find_neighbours(&mat, &steps, &queries, &eligible, &group, pp.neighbours);
+        let nb = find_neighbours(&mat, &d.steps, &queries, &eligible, &group, pp.neighbours);
         let allow_switch = mode != PhaseMode::Fixed;
         let results: Vec<(Vec<u8>, Vec<u8>, usize)> = (0..ns)
             .into_par_iter()
             .map(|s| {
-                let comp = Composite::build(&steps, pp.states, |st| {
+                let comp = Composite::build(&d.steps, pp.states, |st| {
                     let a = nb.get(st, 2 * s);
                     let b = nb.get(st, 2 * s + 1);
-                    // interleave so both haplotypes get slots
-                    a.iter().zip(b.iter()).flat_map(|(x, y)| [*x, *y]).collect::<Vec<u32>>().into_iter()
+                    let c = &d.compat[s][st * cper..(st + 1) * cper];
+                    // genotype-compatible set first, then both haplotypes' neighbours interleaved
+                    let mut v: Vec<u32> = Vec::with_capacity(a.len() * 2 + c.len());
+                    v.extend_from_slice(c);
+                    v.extend(a.iter().zip(b.iter()).flat_map(|(x, y)| [*x, *y]));
+                    v.into_iter()
                 });
-                let mut ha: Vec<u8> = (0..nm).map(|m| haps[m * nh + 2 * s]).collect();
-                let mut hb: Vec<u8> = (0..nm).map(|m| haps[m * nh + 2 * s + 1]).collect();
-                let gs: Vec<u8> = (0..nm).map(|m| g[m * ns + s]).collect();
-                let sw = phase_sample(&mut ha, &mut hb, &gs, &comp, &mat, &r, hmm.err as f32, allow_switch);
+                let mut ha: Vec<u8> = d.order.iter().map(|&m| haps[m * nh + 2 * s]).collect();
+                let mut hb: Vec<u8> = d.order.iter().map(|&m| haps[m * nh + 2 * s + 1]).collect();
+                let gs: Vec<u8> = d.order.iter().map(|&m| g[m * ns + s]).collect();
+                let sw = phase_sample(&mut ha, &mut hb, &gs, &comp, &mat, &d.r, hmm.err as f32, allow_switch);
                 (ha, hb, sw)
             })
             .collect();
         let mut switches = 0;
         for (s, (ha, hb, sw)) in results.into_iter().enumerate() {
             switches += sw;
-            for m in 0..nm {
-                haps[m * nh + 2 * s] = ha[m];
-                haps[m * nh + 2 * s + 1] = hb[m];
+            for (i, &m) in d.order.iter().enumerate() {
+                haps[m * nh + 2 * s] = ha[i];
+                haps[m * nh + 2 * s + 1] = hb[i];
             }
         }
         switches_per_iteration.push(switches);
@@ -163,10 +198,83 @@ pub fn phase(
     PhaseResult { haps, switches_per_iteration }
 }
 
-#[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+/// Reference haplotypes with the longest runs free of opposite homozygotes, ending at
+/// each step end (forward) and starting at each step start (backward). These do not
+/// depend on the current phase estimate, so they keep the state space honest while the
+/// phase is still wrong. Returns `2 * l` haplotypes per step (`u32::MAX` padding).
+pub fn compatible_candidates(refmat: &HapMatrix, n_ref: usize, g: &[u8], steps: &[usize], l: usize) -> Vec<u32> {
+    let n = g.len();
+    let n_steps = steps.len() - 1;
+    let per = 2 * l;
+    let mut out = vec![u32::MAX; n_steps * per];
+    let words = n_ref.div_ceil(64);
+    let last_mask = if n_ref % 64 == 0 { u64::MAX } else { (1u64 << (n_ref % 64)) - 1 };
+    let mut keyed: Vec<(u32, u32)> = Vec::with_capacity(n_ref);
+    // forward: run start (first marker after the last conflict); smaller is longer
+    let mut start = vec![0u32; n_ref];
+    let mut step = 0;
+    for m in 0..n {
+        if g[m] == 0 || g[m] == 2 {
+            let row = refmat.row(m);
+            for wi in 0..words {
+                let mut c = if g[m] == 2 { !row[wi] } else { row[wi] };
+                if wi == words - 1 {
+                    c &= last_mask;
+                }
+                while c != 0 {
+                    let b = c.trailing_zeros() as usize;
+                    start[wi * 64 + b] = m as u32 + 1;
+                    c &= c - 1;
+                }
+            }
+        }
+        if m + 1 == steps[step + 1] {
+            keyed.clear();
+            keyed.extend(start.iter().enumerate().map(|(h, &st)| (st, h as u32)));
+            let k = l.min(keyed.len());
+            if k > 0 {
+                keyed.select_nth_unstable(k - 1);
+                for (i, &(_, h)) in keyed[..k].iter().enumerate() {
+                    out[step * per + i] = h;
+                }
+            }
+            step += 1;
+        }
+    }
+    // backward: run end (last marker before the next conflict); larger is longer
+    let mut end = vec![n as u32; n_ref];
+    let mut step = n_steps;
+    for m in (0..n).rev() {
+        if g[m] == 0 || g[m] == 2 {
+            let row = refmat.row(m);
+            for wi in 0..words {
+                let mut c = if g[m] == 2 { !row[wi] } else { row[wi] };
+                if wi == words - 1 {
+                    c &= last_mask;
+                }
+                while c != 0 {
+                    let b = c.trailing_zeros() as usize;
+                    end[wi * 64 + b] = m as u32;
+                    c &= c - 1;
+                }
+            }
+        }
+        if m == steps[step - 1] {
+            step -= 1;
+            keyed.clear();
+            keyed.extend(end.iter().enumerate().map(|(h, &e)| (u32::MAX - e, h as u32)));
+            let k = l.min(keyed.len());
+            if k > 0 {
+                keyed.select_nth_unstable(k - 1);
+                for (i, &(_, h)) in keyed[..k].iter().enumerate() {
+                    out[step * per + l + i] = h;
+                }
+            }
+        }
+    }
+    out
 }
+
 
 /// One forward sweep of phase decisions for one sample. Returns the number of switches.
 #[allow(clippy::too_many_arguments)]
@@ -223,6 +331,13 @@ pub fn phase_sample(
                     bb[j] = stay * bb[j] + jump_b;
                 }
             }
+            // store the backward vector *before* the emission at m, so a decision can
+            // weigh either allele at m against either suffix
+            if stored[m] != u32::MAX {
+                let o = stored[m] as usize * k;
+                sa[o..o + k].copy_from_slice(&ba);
+                sb[o..o + k].copy_from_slice(&bb);
+            }
             if g[m] != MISSING {
                 for j in 0..k {
                     ba[j] *= lut[(x[j] ^ ha[m]) as usize];
@@ -232,11 +347,6 @@ pub fn phase_sample(
             let (ia, ib) = (1.0 / ba.iter().sum::<f32>(), 1.0 / bb.iter().sum::<f32>());
             ba.iter_mut().for_each(|v| *v *= ia);
             bb.iter_mut().for_each(|v| *v *= ib);
-            if stored[m] != u32::MAX {
-                let o = stored[m] as usize * k;
-                sa[o..o + k].copy_from_slice(&ba);
-                sb[o..o + k].copy_from_slice(&bb);
-            }
         }
     }
     // forward with decisions
@@ -249,16 +359,35 @@ pub fn phase_sample(
     for m in 0..n {
         cur.advance_to(m);
         gather(m, &cur.haps, &mut x);
+        let (mut a, mut b) = if swapped { (ob[m], oa[m]) } else { (oa[m], ob[m]) };
         if stored[m] != u32::MAX {
             let o = stored[m] as usize * k;
             let (b_a, b_b) = (&sa[o..o + k], &sb[o..o + k]);
             let (b1, b2) = if swapped { (b_b, b_a) } else { (b_a, b_b) };
             if g[m] == HET && allow_switch {
-                let keep = dot(&fa, b1) * dot(&fb, b2);
-                let swap = dot(&fa, b2) * dot(&fb, b1);
-                if swap > keep {
-                    swapped = !swapped;
+                // four choices: alleles at m (as is / exchanged) x suffix (as is / exchanged)
+                let d = |f: &[f32], al: u8, bv: &[f32]| -> f32 {
+                    let mut t = 0f32;
+                    for j in 0..k {
+                        t += f[j] * lut[(x[j] ^ al) as usize] * bv[j];
+                    }
+                    t
+                };
+                let keep = d(&fa, a, b1) * d(&fb, b, b2);
+                let swap_all = d(&fa, b, b2) * d(&fb, a, b1);
+                let flip_one = d(&fa, b, b1) * d(&fb, a, b2);
+                let swap_after = d(&fa, a, b2) * d(&fb, b, b1);
+                let best = keep.max(swap_all).max(flip_one).max(swap_after);
+                if best > keep {
                     switches += 1;
+                    if best == swap_all {
+                        swapped = !swapped;
+                        std::mem::swap(&mut a, &mut b);
+                    } else if best == flip_one {
+                        std::mem::swap(&mut a, &mut b);
+                    } else {
+                        swapped = !swapped;
+                    }
                 }
             } else if g[m] == MISSING {
                 let p1 = allele_prob(&fa, b1, &x);
@@ -269,7 +398,6 @@ pub fn phase_sample(
                 continue;
             }
         }
-        let (a, b) = if swapped { (ob[m], oa[m]) } else { (oa[m], ob[m]) };
         ha[m] = a;
         hb[m] = b;
         for j in 0..k {
@@ -345,5 +473,52 @@ mod tests {
         let ta: Vec<u8> = r1.bytes().map(|c| c - b'0').collect();
         let tb: Vec<u8> = r2.bytes().map(|c| c - b'0').collect();
         assert!((ha == ta && hb == tb) || (ha == tb && hb == ta), "{ha:?} {hb:?}");
+    }
+}
+
+#[cfg(test)]
+mod toy {
+    use super::*;
+    #[test]
+    fn random_start_recovers() {
+        let mut rng = crate::util::Rng64::new(5);
+        let n = 400;
+        let nref = 20;
+        let mut mat = HapMatrix::new(n, nref);
+        for m in 0..n {
+            for h in 0..nref {
+                mat.set(m, h, (rng.next_f64() < 0.3) as u8);
+            }
+        }
+        // sample = haps 0 and 1
+        let t1: Vec<u8> = (0..n).map(|m| mat.get(m, 0)).collect();
+        let t2: Vec<u8> = (0..n).map(|m| mat.get(m, 1)).collect();
+        let g: Vec<u8> = t1.iter().zip(&t2).map(|(a, b)| a + b).collect();
+        let mut ha = Vec::new();
+        let mut hb = Vec::new();
+        for m in 0..n {
+            if g[m] == 1 && rng.next_bool() {
+                ha.push(t2[m]);
+                hb.push(t1[m]);
+            } else {
+                ha.push(t1[m]);
+                hb.push(t2[m]);
+            }
+        }
+        let comp = Composite { init: (0..nref as u32).collect(), events: vec![] };
+        let r = vec![0.01f32; n];
+        for it in 0..5 {
+            let sw = phase_sample(&mut ha, &mut hb, &g, &comp, &mat, &r, 0.001, true);
+            let mut errs = 0;
+            let mut last = None;
+            for m in 0..n {
+                if g[m] == 1 {
+                    let same = ha[m] == t1[m];
+                    if let Some(l) = last { if l != same { errs += 1; } }
+                    last = Some(same);
+                }
+            }
+            eprintln!("iter {it}: switches made {sw}, switch errors {errs}");
+        }
     }
 }
