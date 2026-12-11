@@ -247,18 +247,22 @@ pub fn run(
         n_target_haps: target.n_haps(),
         skip: &skip,
     };
-    for (wi, w) in windows.iter().enumerate() {
+    // Windows run two at a time (their haplotypes in parallel within each), so the serial
+    // parts of one window overlap the other; results go to the sink in order.
+    for (ci, pair) in windows.chunks(2).enumerate() {
         let t0 = crate::util::elapsed();
-        let probs = impute_window(&inp, w, &opts.imp, hp);
-        let t1 = crate::util::elapsed();
-        log!(
-            "impute",
-            window = format!("{}/{}", wi + 1, windows.len()),
-            typed = w.t1 - w.t0,
-            markers = w.core_end - w.core_start,
-            secs = format!("{:.2}", t1 - t0)
-        );
-        sink(w, &probs, &ctx)?;
+        let results: Vec<Vec<Vec<u16>>> = pair.par_iter().map(|w| impute_window(&inp, w, &opts.imp, hp)).collect();
+        let secs = crate::util::elapsed() - t0;
+        for (k, (w, probs)) in pair.iter().zip(results).enumerate() {
+            log!(
+                "impute",
+                window = format!("{}/{}", 2 * ci + k + 1, windows.len()),
+                typed = w.t1 - w.t0,
+                markers = w.core_end - w.core_start,
+                secs = format!("{:.2}", secs)
+            );
+            sink(w, &probs, &ctx)?;
+        }
     }
     Ok(ctx)
 }

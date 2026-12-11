@@ -514,11 +514,12 @@ fn cmd_check(a: CheckArgs, threads: usize) -> Result<()> {
 
 fn cmd_folds(a: FoldsArgs, threads: usize) -> Result<()> {
     let c = &a.common;
-    let region = match &c.region {
-        Some(r) => Region::parse(r)?,
-        None => bail!("eval folds needs --region (at least the chromosome)"),
+    let region = c.region.as_deref().map(Region::parse).transpose()?;
+    let (panel, _) = run::load_reference(&c.reference, region.as_ref(), &|_| true, threads, c.max_seqs)?;
+    let region = match region {
+        Some(r) => r,
+        None => Region::parse(&panel.chrom)?,
     };
-    let (panel, _) = run::load_reference(&c.reference, Some(&region), &|_| true, threads, c.max_seqs)?;
     let eval_samples: Vec<String> = match (&a.eval_samples, &a.panel, &a.pop) {
         (Some(f), _, _) => util::read_id_list(f)?,
         (None, Some(p), Some(pop)) => eval::samples_from_panel(p, pop)?,

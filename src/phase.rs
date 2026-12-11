@@ -203,76 +203,100 @@ pub fn phase(
 /// depend on the current phase estimate, so they keep the state space honest while the
 /// phase is still wrong. Returns `2 * l` haplotypes per step (`u32::MAX` padding).
 pub fn compatible_candidates(refmat: &HapMatrix, n_ref: usize, g: &[u8], steps: &[usize], l: usize) -> Vec<u32> {
+    // A reference haplotype's run of compatibility restarts at every opposite
+    // homozygote. Ranking by run start (forward) or run end (backward) is the
+    // same as ordering by "last conflict seen", so the haplotypes are kept in a
+    // linked list in that order: a conflict moves a haplotype to the tail and the
+    // longest runs are read off the head. Ties keep index order, as a sort on
+    // (start, index) would.
     let n = g.len();
     let n_steps = steps.len() - 1;
     let per = 2 * l;
     let mut out = vec![u32::MAX; n_steps * per];
+    if n_ref == 0 {
+        return out;
+    }
     let words = n_ref.div_ceil(64);
     let last_mask = if n_ref % 64 == 0 { u64::MAX } else { (1u64 << (n_ref % 64)) - 1 };
-    let mut keyed: Vec<(u32, u32)> = Vec::with_capacity(n_ref);
-    // forward: run start (first marker after the last conflict); smaller is longer
-    let mut start = vec![0u32; n_ref];
+    let k = l.min(n_ref);
+    let mut list = Lru::new(n_ref);
     let mut step = 0;
     for m in 0..n {
         if g[m] == 0 || g[m] == 2 {
-            let row = refmat.row(m);
-            for wi in 0..words {
-                let mut c = if g[m] == 2 { !row[wi] } else { row[wi] };
-                if wi == words - 1 {
-                    c &= last_mask;
-                }
-                while c != 0 {
-                    let b = c.trailing_zeros() as usize;
-                    start[wi * 64 + b] = m as u32 + 1;
-                    c &= c - 1;
-                }
-            }
+            touch_conflicts(&mut list, refmat.row(m), g[m] == 2, words, last_mask);
         }
         if m + 1 == steps[step + 1] {
-            keyed.clear();
-            keyed.extend(start.iter().enumerate().map(|(h, &st)| (st, h as u32)));
-            let k = l.min(keyed.len());
-            if k > 0 {
-                keyed.select_nth_unstable(k - 1);
-                for (i, &(_, h)) in keyed[..k].iter().enumerate() {
-                    out[step * per + i] = h;
-                }
-            }
+            list.head_into(&mut out[step * per..step * per + k]);
             step += 1;
         }
     }
-    // backward: run end (last marker before the next conflict); larger is longer
-    let mut end = vec![n as u32; n_ref];
+    let mut list = Lru::new(n_ref);
     let mut step = n_steps;
     for m in (0..n).rev() {
         if g[m] == 0 || g[m] == 2 {
-            let row = refmat.row(m);
-            for wi in 0..words {
-                let mut c = if g[m] == 2 { !row[wi] } else { row[wi] };
-                if wi == words - 1 {
-                    c &= last_mask;
-                }
-                while c != 0 {
-                    let b = c.trailing_zeros() as usize;
-                    end[wi * 64 + b] = m as u32;
-                    c &= c - 1;
-                }
-            }
+            touch_conflicts(&mut list, refmat.row(m), g[m] == 2, words, last_mask);
         }
         if m == steps[step - 1] {
             step -= 1;
-            keyed.clear();
-            keyed.extend(end.iter().enumerate().map(|(h, &e)| (u32::MAX - e, h as u32)));
-            let k = l.min(keyed.len());
-            if k > 0 {
-                keyed.select_nth_unstable(k - 1);
-                for (i, &(_, h)) in keyed[..k].iter().enumerate() {
-                    out[step * per + l + i] = h;
-                }
-            }
+            list.head_into(&mut out[step * per + l..step * per + l + k]);
         }
     }
     out
+}
+
+fn touch_conflicts(list: &mut Lru, row: &[u64], hom_alt: bool, words: usize, last_mask: u64) {
+    for wi in 0..words {
+        let mut c = if hom_alt { !row[wi] } else { row[wi] };
+        if wi == words - 1 {
+            c &= last_mask;
+        }
+        while c != 0 {
+            let b = c.trailing_zeros() as usize;
+            list.to_tail((wi * 64 + b) as u32);
+            c &= c - 1;
+        }
+    }
+}
+
+/// Doubly linked list over 0..n in least-recently-touched order.
+struct Lru {
+    prev: Vec<u32>,
+    next: Vec<u32>,
+    head: u32,
+    tail: u32,
+}
+
+impl Lru {
+    const NIL: u32 = u32::MAX;
+    fn new(n: usize) -> Self {
+        let prev = (0..n as u32).map(|i| if i == 0 { Self::NIL } else { i - 1 }).collect();
+        let next = (0..n as u32).map(|i| if i + 1 == n as u32 { Self::NIL } else { i + 1 }).collect();
+        Lru { prev, next, head: 0, tail: n as u32 - 1 }
+    }
+    #[inline]
+    fn to_tail(&mut self, h: u32) {
+        if h == self.tail {
+            return;
+        }
+        let (p, nx) = (self.prev[h as usize], self.next[h as usize]);
+        if p == Self::NIL {
+            self.head = nx;
+        } else {
+            self.next[p as usize] = nx;
+        }
+        self.prev[nx as usize] = p;
+        self.prev[h as usize] = self.tail;
+        self.next[h as usize] = Self::NIL;
+        self.next[self.tail as usize] = h;
+        self.tail = h;
+    }
+    fn head_into(&self, out: &mut [u32]) {
+        let mut h = self.head;
+        for o in out.iter_mut() {
+            *o = h;
+            h = self.next[h as usize];
+        }
+    }
 }
 
 
@@ -294,7 +318,8 @@ pub fn phase_sample(
         return 0;
     }
     let kf = k as f32;
-    let lut = [1.0 - err, err];
+    // Vectors are kept unnormalised between steps: every comparison below uses
+    // each forward and each backward vector once per option, so scale cancels.
     let stored: Vec<u32> = {
         let mut idx = vec![u32::MAX; n];
         let mut c = 0;
@@ -309,44 +334,39 @@ pub fn phase_sample(
     let n_store = stored.iter().filter(|&&x| x != u32::MAX).count();
     let mut sa = vec![0f32; n_store * k];
     let mut sb = vec![0f32; n_store * k];
-    let mut x: Vec<u8> = Vec::with_capacity(k);
-    let gather = |m: usize, haps: &[u32], out: &mut Vec<u8>| {
-        out.clear();
+    let mut x = vec![0f32; k];
+    let gather = |m: usize, haps: &[u32], out: &mut [f32]| {
         let row = mat.row(m);
-        out.extend(haps.iter().map(|&h| ((row[(h >> 6) as usize] >> (h & 63)) & 1) as u8));
+        for (o, &h) in out.iter_mut().zip(haps) {
+            *o = ((row[(h >> 6) as usize] >> (h & 63)) & 1) as f32;
+        }
     };
     // backward: B_m(k) = P(alleles m..end | state k at m), for both haplotypes
     {
         let mut ba = vec![1f32; k];
         let mut bb = vec![1f32; k];
+        let (mut sum_a, mut sum_b) = (kf, kf);
         let mut cur = Cursor::at_end(comp);
         for m in (0..n).rev() {
             cur.retreat_to(m);
             gather(m, &cur.haps, &mut x);
             if m + 1 < n {
                 let rm = r[m];
-                let (stay, jump_a, jump_b) = (1.0 - rm, rm / kf * ba.iter().sum::<f32>(), rm / kf * bb.iter().sum::<f32>());
-                for j in 0..k {
-                    ba[j] = stay * ba[j] + jump_a;
-                    bb[j] = stay * bb[j] + jump_b;
-                }
+                transition(&mut ba, (1.0 - rm) / sum_a, rm / kf);
+                transition(&mut bb, (1.0 - rm) / sum_b, rm / kf);
+                (sum_a, sum_b) = (1.0, 1.0);
             }
-            // store the backward vector *before* the emission at m, so a decision can
-            // weigh either allele at m against either suffix
+            // stored *before* the emission at m, so a decision can weigh either
+            // allele at m against either suffix
             if stored[m] != u32::MAX {
                 let o = stored[m] as usize * k;
                 sa[o..o + k].copy_from_slice(&ba);
                 sb[o..o + k].copy_from_slice(&bb);
             }
             if g[m] != MISSING {
-                for j in 0..k {
-                    ba[j] *= lut[(x[j] ^ ha[m]) as usize];
-                    bb[j] *= lut[(x[j] ^ hb[m]) as usize];
-                }
+                sum_a = emit(&mut ba, &x, ha[m], err);
+                sum_b = emit(&mut bb, &x, hb[m], err);
             }
-            let (ia, ib) = (1.0 / ba.iter().sum::<f32>(), 1.0 / bb.iter().sum::<f32>());
-            ba.iter_mut().for_each(|v| *v *= ia);
-            bb.iter_mut().for_each(|v| *v *= ib);
         }
     }
     // forward with decisions
@@ -356,27 +376,29 @@ pub fn phase_sample(
     let mut switches = 0;
     let mut cur = Cursor::forward(comp);
     let (oa, ob) = (ha.to_vec(), hb.to_vec());
+    let (e0, e1) = (1.0 - err, err);
     for m in 0..n {
         cur.advance_to(m);
         gather(m, &cur.haps, &mut x);
         let (mut a, mut b) = if swapped { (ob[m], oa[m]) } else { (oa[m], ob[m]) };
+        let (mut sum_a, mut sum_b) = (1.0, 1.0);
+        let mut emitted = false;
         if stored[m] != u32::MAX {
             let o = stored[m] as usize * k;
             let (b_a, b_b) = (&sa[o..o + k], &sb[o..o + k]);
             let (b1, b2) = if swapped { (b_b, b_a) } else { (b_a, b_b) };
             if g[m] == HET && allow_switch {
                 // four choices: alleles at m (as is / exchanged) x suffix (as is / exchanged)
-                let d = |f: &[f32], al: u8, bv: &[f32]| -> f32 {
-                    let mut t = 0f32;
-                    for j in 0..k {
-                        t += f[j] * lut[(x[j] ^ al) as usize] * bv[j];
-                    }
-                    t
+                let s = cross_sums(&fa, &fb, b1, b2, &x);
+                // s[i] = (total, carriers of allele 1) for (fa,b1), (fa,b2), (fb,b1), (fb,b2)
+                let d = |i: usize, al: u8| -> f32 {
+                    let (tot, one) = s[i];
+                    if al == 0 { e0 * (tot - one) + e1 * one } else { e1 * (tot - one) + e0 * one }
                 };
-                let keep = d(&fa, a, b1) * d(&fb, b, b2);
-                let swap_all = d(&fa, b, b2) * d(&fb, a, b1);
-                let flip_one = d(&fa, b, b1) * d(&fb, a, b2);
-                let swap_after = d(&fa, a, b2) * d(&fb, b, b1);
+                let keep = d(0, a) * d(3, b);
+                let swap_all = d(1, b) * d(2, a);
+                let flip_one = d(0, b) * d(3, a);
+                let swap_after = d(1, a) * d(2, b);
                 let best = keep.max(swap_all).max(flip_one).max(swap_after);
                 if best > keep {
                     switches += 1;
@@ -390,59 +412,98 @@ pub fn phase_sample(
                     }
                 }
             } else if g[m] == MISSING {
-                let p1 = allele_prob(&fa, b1, &x);
-                let p2 = allele_prob(&fb, b2, &x);
-                ha[m] = (p1 > 0.5) as u8;
-                hb[m] = (p2 > 0.5) as u8;
-                continue_transition(&mut fa, &mut fb, r, m, n, kf);
-                continue;
+                ha[m] = (allele_prob(&fa, b1, &x) > 0.5) as u8;
+                hb[m] = (allele_prob(&fb, b2, &x) > 0.5) as u8;
+                emitted = true;
             }
         }
-        ha[m] = a;
-        hb[m] = b;
-        for j in 0..k {
-            fa[j] *= lut[(x[j] ^ a) as usize];
-            fb[j] *= lut[(x[j] ^ b) as usize];
+        if !emitted {
+            ha[m] = a;
+            hb[m] = b;
+            sum_a = emit(&mut fa, &x, a, err);
+            sum_b = emit(&mut fb, &x, b, err);
         }
-        let (ia, ib) = (1.0 / fa.iter().sum::<f32>(), 1.0 / fb.iter().sum::<f32>());
-        fa.iter_mut().for_each(|v| *v *= ia);
-        fb.iter_mut().for_each(|v| *v *= ib);
-        continue_transition(&mut fa, &mut fb, r, m, n, kf);
+        if m + 1 < n {
+            let rm = r[m];
+            transition(&mut fa, (1.0 - rm) / sum_a, rm / kf);
+            transition(&mut fb, (1.0 - rm) / sum_b, rm / kf);
+        }
     }
     switches
 }
 
+const LANES: usize = 8;
+
+/// Multiplies in the emission for `allele` against slot alleles `x` (0.0/1.0);
+/// returns the new sum.
 #[inline]
-fn continue_transition(fa: &mut [f32], fb: &mut [f32], r: &[f32], m: usize, n: usize, kf: f32) {
-    if m + 1 >= n {
-        return;
+fn emit(f: &mut [f32], x: &[f32], allele: u8, err: f32) -> f32 {
+    let (c0, c1) = if allele == 0 { (1.0 - err, 2.0 * err - 1.0) } else { (err, 1.0 - 2.0 * err) };
+    let mut acc = [0f32; LANES];
+    let mut fc = f.chunks_exact_mut(LANES);
+    let mut xc = x.chunks_exact(LANES);
+    for (fv, xv) in (&mut fc).zip(&mut xc) {
+        for l in 0..LANES {
+            fv[l] *= c0 + c1 * xv[l];
+            acc[l] += fv[l];
+        }
     }
-    let rm = r[m];
-    let stay = 1.0 - rm;
-    let (ja, jb) = (rm / kf * fa.iter().sum::<f32>(), rm / kf * fb.iter().sum::<f32>());
-    for v in fa.iter_mut() {
-        *v = stay * *v + ja;
+    let mut t: f32 = acc.iter().sum();
+    for (fv, &xv) in fc.into_remainder().iter_mut().zip(xc.remainder()) {
+        *fv *= c0 + c1 * xv;
+        t += *fv;
     }
-    for v in fb.iter_mut() {
-        *v = stay * *v + jb;
+    t
+}
+
+/// f <- f * scale + add (normalise and spread the switch mass in one pass).
+#[inline]
+fn transition(f: &mut [f32], scale: f32, add: f32) {
+    for v in f.iter_mut() {
+        *v = *v * scale + add;
     }
 }
 
+/// (sum f*b, sum f*b*x) for the four forward/backward pairings at a het.
 #[inline]
-fn allele_prob(f: &[f32], b: &[f32], x: &[u8]) -> f32 {
+fn cross_sums(fa: &[f32], fb: &[f32], b1: &[f32], b2: &[f32], x: &[f32]) -> [(f32, f32); 4] {
+    let mut t = [[0f32; LANES]; 4];
+    let mut o = [[0f32; LANES]; 4];
+    let k = fa.len();
+    let full = k - k % LANES;
+    for c in (0..full).step_by(LANES) {
+        for l in 0..LANES {
+            let j = c + l;
+            let p = [fa[j] * b1[j], fa[j] * b2[j], fb[j] * b1[j], fb[j] * b2[j]];
+            for i in 0..4 {
+                t[i][l] += p[i];
+                o[i][l] += p[i] * x[j];
+            }
+        }
+    }
+    let mut out = [(0f32, 0f32); 4];
+    for i in 0..4 {
+        out[i] = (t[i].iter().sum(), o[i].iter().sum());
+    }
+    for j in full..k {
+        let p = [fa[j] * b1[j], fa[j] * b2[j], fb[j] * b1[j], fb[j] * b2[j]];
+        for i in 0..4 {
+            out[i].0 += p[i];
+            out[i].1 += p[i] * x[j];
+        }
+    }
+    out
+}
+
+#[inline]
+fn allele_prob(f: &[f32], b: &[f32], x: &[f32]) -> f32 {
     let (mut one, mut tot) = (0f32, 0f32);
     for j in 0..f.len() {
         let p = f[j] * b[j];
         tot += p;
-        if x[j] == 1 {
-            one += p;
-        }
+        one += p * x[j];
     }
-    if tot > 0.0 {
-        one / tot
-    } else {
-        0.0
-    }
+    if tot > 0.0 { one / tot } else { 0.0 }
 }
 
 #[cfg(test)]

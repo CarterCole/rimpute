@@ -68,51 +68,54 @@ pub fn plan_windows(typed_cm: &[f64], typed_ref: &[usize], n_ref: usize, window_
 
 /// Per-thread buffers for interpolation.
 struct Interp {
-    wl: Vec<f32>,
-    wr: Vec<f32>,
-    tl: Vec<u16>,
-    tr: Vec<u16>,
+    /// Per distinct sequence of the current block: summed posterior of the left and
+    /// right typed marker (normalised once both are in).
+    w: Vec<[f32; 2]>,
+    touched: Vec<u16>,
 }
 
 impl Interp {
     fn new() -> Interp {
-        Interp { wl: vec![0.0; 65536], wr: vec![0.0; 65536], tl: Vec::new(), tr: Vec::new() }
+        Interp { w: vec![[0.0; 2]; 65536], touched: Vec::new() }
     }
 }
 
 #[inline]
-fn accumulate(hap2seq: &[u16], haps: &[u32], p: &[f32], w: &mut [f32], touched: &mut Vec<u16>) -> f32 {
+fn accumulate(hap2seq: &[u16], haps: &[u32], p: &[f32], lane: usize, ip: &mut Interp) -> f32 {
     let mut tot = 0.0;
     for (&h, &x) in haps.iter().zip(p) {
         let s = hap2seq[h as usize];
-        if w[s as usize] == 0.0 {
-            touched.push(s);
+        let e = &mut ip.w[s as usize];
+        if e[0] == 0.0 && e[1] == 0.0 {
+            ip.touched.push(s);
         }
-        w[s as usize] += x;
+        e[lane] += x;
         tot += x;
     }
     tot
 }
 
+/// Summed (left, right) weight of the sequences carrying ALT at a marker with
+/// minority-allele carriers `c`.
 #[inline]
-fn carrier_sum(c: &[u16], is_ref: bool, w: &[f32], touched: &[u16], tot: f32) -> f32 {
-    let mut a = 0.0f32;
-    if c.len() <= touched.len() {
+fn carrier_sum(c: &[u16], is_ref: bool, ip: &Interp) -> (f32, f32) {
+    let (mut l, mut r) = (0.0f32, 0.0f32);
+    if c.len() <= ip.touched.len() {
         for &s in c {
-            a += w[s as usize];
+            let e = ip.w[s as usize];
+            l += e[0];
+            r += e[1];
         }
     } else {
-        for &s in touched {
+        for &s in &ip.touched {
             if c.binary_search(&s).is_ok() {
-                a += w[s as usize];
+                let e = ip.w[s as usize];
+                l += e[0];
+                r += e[1];
             }
         }
     }
-    if is_ref {
-        tot - a
-    } else {
-        a
-    }
+    if is_ref { (1.0 - l, 1.0 - r) } else { (l, r) }
 }
 
 /// ALT probabilities of one haplotype at reference markers `[a, b)`, all strictly between
@@ -131,29 +134,29 @@ fn interpolate(
     ip: &mut Interp,
 ) {
     let mut j = a;
+    let span = cr - cl;
     while j < b {
         let blk = &panel.blocks[panel.marker_block[j] as usize];
         let end = b.min(blk.start + blk.n_markers);
-        let totl = accumulate(&blk.hap2seq, left.0, left.1, &mut ip.wl, &mut ip.tl);
-        let totr = accumulate(&blk.hap2seq, right.0, right.1, &mut ip.wr, &mut ip.tr);
+        let totl = accumulate(&blk.hap2seq, left.0, left.1, 0, ip);
+        let totr = accumulate(&blk.hap2seq, right.0, right.1, 1, ip);
         let (il, ir) = (if totl > 0.0 { 1.0 / totl } else { 0.0 }, if totr > 0.0 { 1.0 / totr } else { 0.0 });
-        let span = cr - cl;
+        for &s in &ip.touched {
+            let e = &mut ip.w[s as usize];
+            e[0] *= il;
+            e[1] *= ir;
+        }
         for jj in j..end {
             let (c, is_ref) = blk.carriers(jj - blk.start);
-            let al = carrier_sum(c, is_ref, &ip.wl, &ip.tl, totl) * il;
-            let ar = carrier_sum(c, is_ref, &ip.wr, &ip.tr, totr) * ir;
+            let (al, ar) = carrier_sum(c, is_ref, ip);
             let wl = if span > 1e-12 { ((cr - cm[jj]) / span).clamp(0.0, 1.0) as f32 } else { 0.5 };
             let p = (wl * al + (1.0 - wl) * ar).clamp(0.0, 1.0);
             out[jj - a] = (p * 65535.0 + 0.5) as u16;
         }
-        for &s in &ip.tl {
-            ip.wl[s as usize] = 0.0;
+        for &s in &ip.touched {
+            ip.w[s as usize] = [0.0; 2];
         }
-        for &s in &ip.tr {
-            ip.wr[s as usize] = 0.0;
-        }
-        ip.tl.clear();
-        ip.tr.clear();
+        ip.touched.clear();
         j = end;
     }
 }
