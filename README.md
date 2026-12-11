@@ -239,4 +239,5 @@ Diagnostics used during development (environment variables, not part of the inte
 
 ## Licence
 
-Not yet chosen.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

@@ -2,6 +2,13 @@
 name = "rimpute"
 version = "0.1.0"
 edition = "2024"
+description = "Genotype phasing and imputation along the lines of Beagle 5: VCF/BCF in, Beagle-style imputed VCF out"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/CarterCole/rimpute"
+readme = "README.md"
+keywords = ["imputation", "phasing", "genotype", "vcf", "genomics"]
+categories = ["science", "command-line-utilities"]
+exclude = ["/.github", "/target", "/bench", "/scratch"]
 
 [dependencies]
 anyhow = "1.0.105"
